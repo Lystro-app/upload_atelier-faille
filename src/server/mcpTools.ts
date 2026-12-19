@@ -39,6 +39,40 @@ async function resolveDesign(input: {
   return prepDesign(raw);
 }
 
+// Google-Flow-Mockups liegen im selben Drive-Ordner wie das Design und heissen
+// "<Designname>_mockup1.jpg", "<Designname> mockup 2.png" usw. Alles mit
+// "mockup" im Namen ist nie selbst ein Design.
+const MOCKUP_RE = /mockup/i;
+function baseName(name: string): string {
+  return name.replace(/\.[^.]+$/, "").trim().toLowerCase();
+}
+function isFlowMockupName(name: string): boolean {
+  return MOCKUP_RE.test(baseName(name));
+}
+function flowMockupsFor<T extends { name: string }>(designName: string, files: T[]): T[] {
+  const base = baseName(designName);
+  return files
+    .filter(f => {
+      const b = baseName(f.name);
+      return b.startsWith(base) && /^[\s_-]*mockup/i.test(b.slice(base.length));
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, "de", { numeric: true }));
+}
+
+async function resolveMockupImages(input: { mockupDriveFileIds?: string[]; mockupUrls?: string[] }): Promise<string[]> {
+  const out: string[] = [];
+  for (const id of input.mockupDriveFileIds || []) {
+    if (!driveConfigured()) throw new Error("Google Drive nicht konfiguriert (GOOGLE_SERVICE_ACCOUNT_JSON fehlt)");
+    out.push((await driveDownload(id)).toString("base64"));
+  }
+  for (const url of input.mockupUrls || []) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`Mockup-URL ${url} -> ${r.status}`);
+    out.push(Buffer.from(await r.arrayBuffer()).toString("base64"));
+  }
+  return out;
+}
+
 function batchLimit(): number {
   const v = Number(process.env.MCP_BATCH_LIMIT);
   return Number.isFinite(v) && v > 0 ? v : 5;
@@ -49,7 +83,7 @@ export function buildMcpServer(): McpServer {
 
   server.tool(
     "list_mockups",
-    "Listet die konfigurierten Mockup-Listen (vertikal/horizontal) mit Anzahl und Namen.",
+    "Listet die alten PSD-Mockup-Vorlagen (vertikal/horizontal). Die Pipeline nutzt sie nur noch mit templateMockups=true; Standard sind Google-Flow-Mockups.",
     {},
     async () => {
       const lists = getMockupLists();
@@ -81,7 +115,7 @@ export function buildMcpServer(): McpServer {
       return {
         content: [{
           type: "text",
-          text: JSON.stringify({ count: files.length, files: files.map(f => ({ id: f.id, name: f.name })) }, null, 2),
+          text: JSON.stringify({ count: files.length, files: files.map(f => ({ id: f.id, name: f.name, flowMockup: isFlowMockupName(f.name) })) }, null, 2),
         }],
       };
     }
@@ -89,7 +123,7 @@ export function buildMcpServer(): McpServer {
 
   server.tool(
     "render_preview",
-    "Rendert EIN Mockup mit einem Design (headless, kein Upload) und gibt das Bild zurück. Zum Prüfen der Platzierung vor dem echten Upload.",
+    "Rendert EINE alte PSD-Mockup-Vorlage mit einem Design (headless, kein Upload). Nur noch für den Notnagel templateMockups=true relevant.",
     {
       orientation: z.enum(["vertical", "horizontal"]),
       mockupId: z.string().describe("id aus list_mockups"),
@@ -120,7 +154,7 @@ export function buildMcpServer(): McpServer {
 
   server.tool(
     "upload_design",
-    "Lädt EIN Design headless hoch: rendert alle Mockups, legt Printify-Produkte (Leinwand + Gerahmt) an, published zu Shopify und hängt die Mockups an. dryRun=true rendert nur (keine Produkte). ACHTUNG: ohne dryRun werden echte Produkte im Live-Shop erstellt.",
+    "Lädt EIN Design headless hoch: legt Printify-Produkte (Leinwand + Gerahmt) an und hängt die Google-Flow-Mockups zu diesem Design an (mockupDriveFileIds/mockupUrls, Reihenfolge = Bildreihenfolge). Die alten PSD-Vorlagen sind aus. dryRun=true legt keine Produkte an. ACHTUNG: ohne dryRun werden echte Produkte erstellt.",
     {
       imageBase64: z.string().optional(),
       imageUrl: z.string().optional(),
@@ -130,10 +164,16 @@ export function buildMcpServer(): McpServer {
       scope: z.enum(["auto", "vertical", "horizontal", "both"]).optional().describe("welche Mockup-Listen (default auto)"),
       publish: z.boolean().optional().describe("zu Shopify publishen (default true)"),
       dryRun: z.boolean().optional().describe("nur rendern, keine Produkte anlegen (default false)"),
+      mockupDriveFileIds: z.array(z.string()).optional().describe("Google-Drive-Datei-IDs der fertigen Flow-Mockups zu diesem Design"),
+      mockupUrls: z.array(z.string()).optional().describe("http(s)-URLs der fertigen Flow-Mockups zu diesem Design"),
+      templateMockups: z.boolean().optional().describe("Notnagel: alte PSD-Vorlagen zusätzlich rendern (default false)"),
     },
-    async ({ imageBase64, imageUrl, driveFileId, filename, title, scope, publish, dryRun }) => {
+    async ({ imageBase64, imageUrl, driveFileId, filename, title, scope, publish, dryRun, mockupDriveFileIds, mockupUrls, templateMockups }) => {
       const designBuf = await resolveDesign({ imageBase64, imageUrl, driveFileId });
+      const mockupImages = await resolveMockupImages({ mockupDriveFileIds, mockupUrls });
       const result = await runPipeline({
+        mockupImages,
+        templateMockups,
         imageBase64: designBuf.toString("base64"),
         filename,
         title,
@@ -151,7 +191,7 @@ export function buildMcpServer(): McpServer {
 
   server.tool(
     "upload_folder",
-    "Batch: lädt bis zu `limit` Designs aus einem Google-Drive-Ordner hoch (Reihenfolge nach Dateiname). publish default true = direkt live in Shopify. Verarbeitet sequenziell ab `offset`; bei großen Ordnern mehrfach mit steigendem offset aufrufen (jeder Call bleibt im Server-Timeout). ACHTUNG: erstellt echte Live-Produkte.",
+    "Batch: lädt bis zu `limit` Designs aus einem Google-Drive-Ordner hoch (Reihenfolge nach Dateiname). Dateien mit \"mockup\" im Namen sind Google-Flow-Mockups und keine Designs; sie werden dem Design zugeordnet, dessen Name davor steht (\"Abendlicht_mockup1.jpg\" gehört zu \"Abendlicht.png\"). Die alten PSD-Vorlagen sind aus. publish default true = direkt live in Shopify. Verarbeitet sequenziell ab `offset`; bei großen Ordnern mehrfach mit steigendem offset aufrufen (jeder Call bleibt im Server-Timeout). ACHTUNG: erstellt echte Live-Produkte.",
     {
       driveFolderId: z.string().describe("Google-Drive-Ordner-ID"),
       limit: z.number().optional().describe(`max. Designs pro Call (default ${batchLimit()})`),
@@ -159,12 +199,15 @@ export function buildMcpServer(): McpServer {
       scope: z.enum(["auto", "vertical", "horizontal", "both"]).optional(),
       publish: z.boolean().optional().describe("zu Shopify publishen (default true)"),
       dryRun: z.boolean().optional().describe("nur rendern, keine Produkte (default false)"),
+      templateMockups: z.boolean().optional().describe("Notnagel: alte PSD-Vorlagen zusätzlich rendern (default false)"),
     },
-    async ({ driveFolderId, limit, offset, scope, publish, dryRun }) => {
+    async ({ driveFolderId, limit, offset, scope, publish, dryRun, templateMockups }) => {
       if (!driveConfigured()) {
         return { isError: true, content: [{ type: "text", text: "Google Drive nicht konfiguriert (GOOGLE_SERVICE_ACCOUNT_JSON fehlt)" }] };
       }
-      const all = await driveListImages(driveFolderId);
+      const files = await driveListImages(driveFolderId);
+      const mockupFiles = files.filter(f => isFlowMockupName(f.name));
+      const all = files.filter(f => !isFlowMockupName(f.name));
       const start = offset && offset > 0 ? offset : 0;
       const lim = limit && limit > 0 ? limit : batchLimit();
       const slice = all.slice(start, start + lim);
@@ -173,7 +216,11 @@ export function buildMcpServer(): McpServer {
       for (const f of slice) {
         try {
           const designBuf = await prepDesign(await driveDownload(f.id));
+          const mine = flowMockupsFor(f.name, mockupFiles);
+          const mockupImages = await resolveMockupImages({ mockupDriveFileIds: mine.map(m => m.id) });
           const r = await runPipeline({
+            mockupImages,
+            templateMockups,
             imageBase64: designBuf.toString("base64"),
             filename: f.name,
             scope,
@@ -184,6 +231,7 @@ export function buildMcpServer(): McpServer {
             file: f.name,
             ok: r.ok,
             title: r.title,
+            flowMockups: mine.map(m => m.name),
             products: r.products.map(p => ({ type: p.type, shopifyProductId: p.shopifyProductId, error: p.error })),
           });
         } catch (e: any) {

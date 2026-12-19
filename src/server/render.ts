@@ -188,10 +188,18 @@ export async function renderStaticImage(
   imagePath: string,
   opts: RenderOptions = {}
 ): Promise<RenderResult> {
-  const maxEdge = opts.maxEdge ?? 1200;
-  const quality = opts.quality ?? 85;
+  return renderStaticBuffer(fs.readFileSync(imagePath), opts);
+}
+
+// Fertiges Mockup-Bild (z. B. aus Google Flow) als Buffer: nur verkleinern + WebP.
+export async function renderStaticBuffer(
+  imageBuf: Buffer,
+  opts: RenderOptions = {}
+): Promise<RenderResult> {
+  const maxEdge = opts.maxEdge ?? 2000;
+  const quality = opts.quality ?? 88;
   const { loadImage } = await import("@napi-rs/canvas");
-  const img = await loadImage(fs.readFileSync(imagePath));
+  const img = await loadImage(imageBuf);
   const long = Math.max(img.width, img.height);
   const scale = long > maxEdge ? maxEdge / long : 1;
   const ow = Math.max(1, Math.round(img.width * scale));

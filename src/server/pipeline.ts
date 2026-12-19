@@ -7,7 +7,7 @@
 
 import express, { type Router } from "express";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
-import { renderMockup, renderStaticImage } from "./render";
+import { renderMockup, renderStaticImage, renderStaticBuffer } from "./render";
 import { resolveMockupFile, getMockupLists } from "./mockups";
 import { createMedusaProductFromPrintify } from "./medusa";
 
@@ -68,6 +68,12 @@ export interface PipelineInput {
   target?: Target;     // default "printify"
   publish?: boolean;   // nur für target shopify/both relevant
   dryRun?: boolean;    // nur rendern + Gemini, keine Writes
+  // Fertige Mockups zu genau diesem Design (Google Flow), base64 oder dataUrl.
+  // Werden 1:1 angehaengt, in dieser Reihenfolge.
+  mockupImages?: string[];
+  // Alte PSD-Vorlagen aus data/mockups rendern. Default aus: Mockups kommen
+  // aus Google Flow. Nur als Notnagel, solange die Vorlagen noch existieren.
+  templateMockups?: boolean;
 }
 
 export interface PipelineProduct {
@@ -142,10 +148,23 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineResult>
     }
   }
 
-  // 3) Mockups rendern (direkt, kein Browser)
-  const lists = getMockupLists();
-  const targetOrientations = listsForScope(scope, orientation);
+  // 3) Mockups: Google-Flow-Bilder zum Design, PSD-Vorlagen nur auf Wunsch
   const out: { dataUrl: string; filename: string }[] = [];
+  for (const [i, img] of (input.mockupImages || []).entries()) {
+    try {
+      const r = await renderStaticBuffer(decodeBase64(img));
+      out.push({
+        dataUrl: `data:${r.mime};base64,${r.buffer.toString("base64")}`,
+        filename: `${title}-${out.length + 1}.webp`,
+      });
+    } catch (e: any) {
+      push(`Flow-Mockup ${i + 1} unlesbar: ${e.message}`);
+    }
+  }
+  if (input.mockupImages?.length) push(`${out.length} Flow-Mockups uebernommen`);
+  const lists = getMockupLists();
+  const targetOrientations = input.templateMockups ? listsForScope(scope, orientation) : [];
+  if (!input.templateMockups) push("PSD-Vorlagen aus (Mockups kommen aus Google Flow)");
   for (const ori of targetOrientations) {
     for (const item of lists[ori]) {
       try {
@@ -163,7 +182,8 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineResult>
       }
     }
   }
-  push(`${out.length} Mockups gerendert`);
+  push(`${out.length} Mockups gesamt`);
+  if (out.length === 0) push("WARN: keine Mockups - Produkt bekommt nur die Printify-Bilder");
 
   if (dryRun) {
     return {
@@ -309,6 +329,8 @@ export function createPipelineRouter(): Router {
         target: body.target,
         publish: body.publish,
         dryRun: body.dryRun,
+        mockupImages: Array.isArray(body.mockupImages) ? body.mockupImages.map(String) : undefined,
+        templateMockups: body.templateMockups === true,
       });
       res.json(result);
     } catch (e: any) {
